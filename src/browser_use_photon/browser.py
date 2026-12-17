@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -155,10 +156,11 @@ class BrowserRunner:
                 domain_kwargs["prohibited_domains"] = list(self._config.prohibited_domains)
 
             if self._config.browser_use_api_key:
+                os.environ["BROWSER_USE_API_KEY"] = self._config.browser_use_api_key
                 browser = Browser(
                     "cloud",
-                    api_key=self._config.browser_use_api_key,
                     keep_alive=True,
+                    live_view=False,
                     **domain_kwargs,
                 )
             else:

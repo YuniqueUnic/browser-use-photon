@@ -12,7 +12,6 @@ from browser_use_photon.allowlist import parse_handles
 
 logger = logging.getLogger(__name__)
 
-API_VERSION = "2026-07-01"
 DEFAULT_API_URL = "https://api.photon.codes"
 DEFAULT_MODEL = "anthropic/claude-sonnet-4.5"
 DEFAULT_MAX_STEPS = 20

@@ -11,19 +11,25 @@ from pathlib import Path
 from typing import Any, cast
 
 import socketio
-from photon_api import ApiError, AsyncPhoton, UploadFile
-from photon_api.generated.models import (
+from photon_api import ApiError, PhotonError, TransportError
+from photon_api.uploads import UploadFile
+from photon_api.v2026_07_01 import API_VERSION, AsyncPhoton
+from photon_api.v2026_07_01.generated.models import (
     SendAttachmentContent,
     SendMessageReadContent,
     SendMessageRequest,
     SendTextContent,
     SendTypingContent,
 )
-from photon_api.rpc_generated import (
+from photon_api.v2026_07_01.rpc_generated import (
     DownloadAttachmentInput,
     DownloadAttachmentPath,
     GetAttachmentInput,
     GetAttachmentPath,
+    MarkSpaceReadHeader,
+    MarkSpaceReadInput,
+    MarkSpaceReadPath,
+    MarkSpaceReadQuery,
     SendMessageHeader,
     SendMessageInput,
     SendMessagePath,
@@ -36,7 +42,7 @@ from pydantic_ai.messages import BinaryContent
 from browser_use_photon import __version__
 from browser_use_photon.agent import AgentReply, ConversationController
 from browser_use_photon.allowlist import AllowDecision, AllowlistGuard, PhotonHandleLookup
-from browser_use_photon.config import API_VERSION, Config
+from browser_use_photon.config import Config
 from browser_use_photon.cursor import FileCursorStore, write_json_atomic
 
 logger = logging.getLogger(__name__)
@@ -147,10 +153,7 @@ class PhotonRuntime:
         self._controller = controller
         self._sdk = sdk or AsyncPhoton(
             base_url=config.photon_api_url,
-            headers={
-                "Authorization": f"Bearer {config.photon_api_key}",
-                "Photon-Version": API_VERSION,
-            },
+            headers={"Authorization": f"Bearer {config.photon_api_key}"},
             user_agent=USER_AGENT,
         )
         self._guard = guard or AllowlistGuard(
@@ -411,16 +414,39 @@ class PhotonRuntime:
         task.add_done_callback(self._inflight.discard)
         return True
 
+    async def _call_with_attachment_retry(self, fn: Any) -> Any:
+        """Retry once when an inbound attachment is still being ingested (409/429/503)."""
+        for attempt in range(2):
+            try:
+                return await fn()
+            except ApiError as exc:
+                if attempt == 0 and exc.status in {409, 429, 503}:
+                    retry_after = 1.5
+                    raw = exc.headers.get("retry-after") or exc.headers.get("Retry-After")
+                    if raw:
+                        with contextlib.suppress(ValueError):
+                            retry_after = min(max(float(raw), 0.2), 5.0)
+                    await asyncio.sleep(retry_after)
+                    continue
+                raise
+            except TransportError:
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
+
     async def _download_inbound_images(self, attachment_ids: list[str]) -> list[BinaryContent]:
         """Download up to MAX_INBOUND_IMAGES image attachments safely after allowlist check."""
         images: list[BinaryContent] = []
         for attachment_id in attachment_ids[:MAX_INBOUND_IMAGES]:
             try:
-                meta = await self._sdk.projects.get_attachment(
-                    GetAttachmentInput(
-                        path=GetAttachmentPath(
-                            id=self._config.photon_project_id,
-                            attachmentId=attachment_id,
+                meta = await self._call_with_attachment_retry(
+                    lambda aid=attachment_id: self._sdk.projects.get_attachment(
+                        GetAttachmentInput(
+                            path=GetAttachmentPath(
+                                id=self._config.photon_project_id,
+                                attachmentId=aid,
+                            )
                         )
                     )
                 )
@@ -435,16 +461,20 @@ class PhotonRuntime:
                         size_bytes,
                     )
                     continue
-                data = await self._sdk.projects.download_attachment(
-                    DownloadAttachmentInput(
-                        path=DownloadAttachmentPath(
-                            id=self._config.photon_project_id,
-                            attachmentId=attachment_id,
+                data = await self._call_with_attachment_retry(
+                    lambda aid=attachment_id: self._sdk.projects.download_attachment(
+                        DownloadAttachmentInput(
+                            path=DownloadAttachmentPath(
+                                id=self._config.photon_project_id,
+                                attachmentId=aid,
+                            )
                         )
                     )
                 )
                 if data and len(data) <= MAX_INBOUND_IMAGE_BYTES:
                     images.append(BinaryContent(data=data, media_type=content_type))
+            except PhotonError as exc:
+                logger.warning("Could not download inbound attachment %s: %s", attachment_id, exc)
             except Exception as exc:
                 logger.warning("Could not download inbound attachment %s: %s", attachment_id, exc)
         return images
@@ -460,7 +490,7 @@ class PhotonRuntime:
         attachment_ids: list[str],
         parent_message_id: str | None,
     ) -> None:
-        await self._mark_read(space_id, agent_id, message_id)
+        await self._mark_read(space_id, agent_id, message_id, platform)
         stop_typing = asyncio.Event()
         typing_started = [False]
         typing_task = asyncio.create_task(
@@ -469,8 +499,20 @@ class PhotonRuntime:
         )
         ack_sent = [False]
 
+        async def _cleanup_typing() -> None:
+            if stop_typing.is_set():
+                return
+            stop_typing.set()
+            typing_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await typing_task
+            if typing_started[0]:
+                typing_started[0] = False
+                await self._set_typing(space_id, agent_id, active=False)
+
         async def _on_browse_start(queued: bool) -> None:
-            if not self._config.progress_updates or ack_sent[0]:
+            # Skip standalone progress emails so we don't spam the user's inbox.
+            if not self._config.progress_updates or platform == "email" or ack_sent[0]:
                 return
             ack_sent[0] = True
             notice = (
@@ -490,6 +532,7 @@ class PhotonRuntime:
         try:
             images = await self._download_inbound_images(attachment_ids) if attachment_ids else []
             if not text and not images:
+                await _cleanup_typing()
                 await self._send_text(
                     space_id,
                     agent_id,
@@ -505,6 +548,8 @@ class PhotonRuntime:
                 platform=platform,
                 on_browse_start=_on_browse_start,
             )
+            # Stop the typing refresh loop before sending the final reply to avoid post-reply races.
+            await _cleanup_typing()
             await self._send_reply(
                 space_id,
                 agent_id,
@@ -516,6 +561,7 @@ class PhotonRuntime:
             logger.info("Turn %s in space %s was cancelled", message_id, space_id)
         except Exception as exc:
             logger.exception("Turn %s failed: %s", message_id, exc)
+            await _cleanup_typing()
             with contextlib.suppress(Exception):
                 await self._send_text(
                     space_id,
@@ -525,12 +571,7 @@ class PhotonRuntime:
                     parent_message_id=parent_message_id,
                 )
         finally:
-            stop_typing.set()
-            typing_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await typing_task
-            if typing_started[0]:
-                await self._set_typing(space_id, agent_id, active=False)
+            await _cleanup_typing()
 
     async def _typing_loop(
         self,
@@ -547,20 +588,39 @@ class PhotonRuntime:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=TYPING_REFRESH_S)
 
-    async def _mark_read(self, space_id: str, agent_id: str, message_id: str) -> None:
+    async def _mark_read(
+        self,
+        space_id: str,
+        agent_id: str,
+        message_id: str,
+        platform: str,
+    ) -> None:
         try:
-            await self._sdk.projects.send_message(
-                SendMessageInput(
-                    path=SendMessagePath(id=self._config.photon_project_id),
-                    headers=SendMessageHeader(idempotency_key=f"read:{message_id}"),
-                    body=SendMessageRequest(
-                        spaceId=space_id,
-                        senderId=agent_id,
-                        parentMessageId=message_id,
-                        content=SendMessageReadContent(type="message.read"),
-                    ),
+            if platform == "imessage":
+                # iMessage marks the whole conversation read via Space read receipts.
+                await self._sdk.projects.mark_space_read(
+                    MarkSpaceReadInput(
+                        path=MarkSpaceReadPath(
+                            id=self._config.photon_project_id,
+                            spaceId=space_id,
+                        ),
+                        query=MarkSpaceReadQuery(actorId=agent_id),
+                        headers=MarkSpaceReadHeader(idempotency_key=f"read:{message_id}"),
+                    )
                 )
-            )
+            else:
+                await self._sdk.projects.send_message(
+                    SendMessageInput(
+                        path=SendMessagePath(id=self._config.photon_project_id),
+                        headers=SendMessageHeader(idempotency_key=f"read:{message_id}"),
+                        body=SendMessageRequest(
+                            spaceId=space_id,
+                            senderId=agent_id,
+                            parentMessageId=message_id,
+                            content=SendMessageReadContent(type="message.read"),
+                        ),
+                    )
+                )
         except ApiError as exc:
             logger.debug("Read receipt not sent for %s: %s", message_id, exc)
         except Exception as exc:

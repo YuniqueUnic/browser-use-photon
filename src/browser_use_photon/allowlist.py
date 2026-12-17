@@ -10,8 +10,9 @@ from collections import OrderedDict
 from enum import Enum, auto
 from typing import Any, Protocol
 
-from photon_api import ApiError, AsyncPhoton, TransportError
-from photon_api.rpc_generated import GetUserInput, GetUserPath
+from photon_api import ApiError, TransportError
+from photon_api.v2026_07_01 import AsyncPhoton
+from photon_api.v2026_07_01.rpc_generated import GetUserInput, GetUserPath
 
 logger = logging.getLogger(__name__)
 

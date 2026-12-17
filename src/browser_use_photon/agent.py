@@ -56,11 +56,11 @@ _MD_CODE_FENCE_RE = re.compile(r"(?m)^```[a-zA-Z0-9_-]*\s*$")
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _EXCESS_BLANKS_RE = re.compile(r"\n{3,}")
-_PLAIN_PLATFORMS = frozenset({"imessage", "sms"})
 
 
 def format_for_messaging(text: str, platform: str = "") -> str:
-    """Strip markdown artifacts that break native link previews or look noisy in chat apps."""
+    """Strip markdown artifacts that break link previews or show raw syntax in plain text."""
+    _ = platform
     cleaned = text.strip()
     if not cleaned:
         return ""
@@ -72,13 +72,20 @@ def format_for_messaging(text: str, platform: str = "") -> str:
         return f"{label}: {url}"
 
     cleaned = _MD_LINK_RE.sub(_replace_link, cleaned)
-    if platform in _PLAIN_PLATFORMS or not platform:
-        cleaned = _MD_CODE_FENCE_RE.sub("", cleaned)
-        cleaned = _MD_HEADING_RE.sub("", cleaned)
-        cleaned = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", cleaned)
-        cleaned = _MD_INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = _MD_CODE_FENCE_RE.sub("", cleaned)
+    cleaned = _MD_HEADING_RE.sub("", cleaned)
+    cleaned = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", cleaned)
+    cleaned = _MD_INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _EXCESS_BLANKS_RE.sub("\n\n", cleaned)
     return cleaned.strip()
+
+
+def _redact_secrets(message: str, secrets: Sequence[str | None]) -> str:
+    redacted = message
+    for secret in secrets:
+        if secret and len(secret) >= 6:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
 
 
 class BrowserExecutor(Protocol):
@@ -218,11 +225,25 @@ def build_chat_agent(
             task: Self-contained instructions for the site(s) to visit and what to find or do.
             capture_screenshot: Whether to attach the final webpage screenshot to the reply.
         """
-        result = await ctx.deps.runner.run(
-            task,
-            include_screenshot=capture_screenshot,
-            on_start=ctx.deps.on_browse_start,
-        )
+        try:
+            result = await ctx.deps.runner.run(
+                task,
+                include_screenshot=capture_screenshot,
+                on_start=ctx.deps.on_browse_start,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe_error = _redact_secrets(
+                str(exc) or type(exc).__name__,
+                (
+                    config.openrouter_api_key,
+                    config.browser_use_api_key,
+                    config.photon_api_key,
+                ),
+            )
+            logger.warning("Browser task raised %s: %s", type(exc).__name__, safe_error)
+            return f"[status=error]\nBrowser could not complete the task: {safe_error[:500]}"
         if result.screenshot:
             ctx.deps.screenshot = result.screenshot
             ctx.deps.screenshot_media_type = result.screenshot_media_type

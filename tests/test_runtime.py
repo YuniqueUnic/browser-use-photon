@@ -85,6 +85,7 @@ def _make_event(
 class FakeProjectsApi:
     def __init__(self) -> None:
         self.sent: list[Any] = []
+        self.space_reads: list[Any] = []
         self.uploads: list[Any] = []
         self.downloads: list[str] = []
         self.attachments: dict[str, tuple[str, bytes]] = {}
@@ -92,6 +93,9 @@ class FakeProjectsApi:
     async def send_message(self, inp: Any) -> dict[str, Any]:
         self.sent.append(inp)
         return {"id": f"sent_{len(self.sent)}"}
+
+    async def mark_space_read(self, inp: Any) -> None:
+        self.space_reads.append(inp)
 
     async def upload_attachment(self, inp: Any) -> SimpleNamespace:
         self.uploads.append(inp)
@@ -276,8 +280,15 @@ async def test_runtime_sends_text_and_screenshot_separately(tmp_path: Path) -> N
     assert len(sdk.projects.uploads) == 1
     assert sdk.projects.uploads[0].headers.idempotency_key == "reply:pho_msg_42:shot-up"
 
+    assert len(sdk.projects.space_reads) == 1
+    read_req = sdk.projects.space_reads[0]
+    assert read_req.path.id == "pho_prj_test"
+    assert read_req.path.space_id == "pho_spc_1"
+    assert read_req.query.actor_id == "pho_usr_agent"
+    assert read_req.headers.idempotency_key == "read:pho_msg_42"
+
     types_sent = [item.body.content.type for item in sdk.projects.sent]
-    assert "message.read" in types_sent
+    assert "message.read" not in types_sent
     assert "typing" in types_sent
     assert "text" in types_sent
     assert "attachment" in types_sent
@@ -414,7 +425,9 @@ async def test_socketio_stream_handshake_and_delivery(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.05)
 
-        assert {"message.read", "typing", "text", "attachment"}.issubset(
+        assert len(sdk.projects.space_reads) == 1
+        assert sdk.projects.space_reads[0].path.space_id == "pho_spc_1"
+        assert {"typing", "text", "attachment"}.issubset(
             {i.body.content.type for i in sdk.projects.sent}
         )
         assert await runtime._cursor_store.load() == 6
@@ -539,3 +552,155 @@ async def test_email_threading_inbound_images_and_custom_tools(tmp_path: Path) -
     reply_msg = next(i for i in sdk.projects.sent if i.body.content.type == "text")
     assert reply_msg.body.parentMessageId == "pho_msg_email"
     assert "Site: https://ex.io" in reply_msg.body.content.text
+    assert "**" not in reply_msg.body.content.text
+    # Non-iMessage platforms still use message.read rather than mark_space_read.
+    assert sdk.projects.space_reads == []
+    assert any(i.body.content.type == "message.read" for i in sdk.projects.sent)
+
+
+async def test_cloud_browser_options_and_error_redaction(tmp_path: Path, monkeypatch: Any) -> None:
+    import browser_use
+
+    from browser_use_photon.agent import _redact_secrets, build_chat_agent
+    from browser_use_photon.browser import BrowserRunner
+
+    # 1. Verify BrowserRunner constructs real Browser("cloud", ...) without unsupported kwargs
+    captured_browser: list[Any] = []
+
+    class StubAgent:
+        def __init__(self, *, browser: Any, **kwargs: Any) -> None:
+            captured_browser.append(browser)
+
+        async def run(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                steps=0,
+                status="completed",
+                duration_s=0.1,
+                error=None,
+                partial=None,
+                messages=[],
+                final_result=lambda: "Cloud result",
+            )
+
+    monkeypatch.setattr(browser_use, "Agent", StubAgent)
+    cfg = _make_config(
+        tmp_path,
+        BROWSER_USE_API_KEY="bu_test_key",
+        ALLOWED_DOMAINS="example.com",
+    )
+    res = await BrowserRunner(cfg).run("Open example.com")
+    assert res.text == "Cloud result"
+    assert len(captured_browser) == 1
+    assert captured_browser[0].kind == "cloud"
+    assert captured_browser[0].live_view is False
+
+    # 2. Verify secret redaction in error strings
+    leaked = f"Auth failed for {cfg.openrouter_api_key} and {cfg.browser_use_api_key}"
+    cleaned = _redact_secrets(leaked, (cfg.openrouter_api_key, cfg.browser_use_api_key))
+    assert cfg.openrouter_api_key not in cleaned
+    assert cfg.browser_use_api_key not in cleaned
+    assert "[REDACTED]" in cleaned
+
+    # 3. Verify browse tool catches runner exceptions without crashing the turn
+    class FailingRunner:
+        async def run(self, task: str, **kwargs: Any) -> BrowserTaskResult:
+            raise RuntimeError(f"Upstream rejected {cfg.browser_use_api_key}")
+
+    tool_returns: list[str] = []
+
+    def inspect_error_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, ToolReturnPart):
+                        tool_returns.append(str(part.content))
+        if not tool_returns:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="browse", args={"task": "Visit example.com"})]
+            )
+        return ModelResponse(parts=[TextPart(content="Could not complete browser task.")])
+
+    chat_agent = build_chat_agent(cfg)
+    with chat_agent.override(model=FunctionModel(inspect_error_model)):
+        controller = ConversationController(
+            runner=FailingRunner(),  # type: ignore[arg-type]
+            sessions=SessionStore(tmp_path / "sessions.json"),
+            chat_agent=chat_agent,
+        )
+        reply = await controller.run_message("pho_spc_err", "Check site")
+
+    assert reply.text == "Could not complete browser task."
+    assert len(tool_returns) == 1
+    assert "[status=error]" in tool_returns[0]
+    assert cfg.browser_use_api_key not in tool_returns[0]
+
+
+async def test_attachment_retry_email_no_ack_and_typing_order(tmp_path: Path) -> None:
+    from photon_api import ApiError
+
+    cfg = _make_config(tmp_path)
+    sdk = FakeSdk()
+    sdk.projects.attachments["pho_att_flaky"] = ("image/jpeg", b"\xff\xd8\xff\xe0img")
+
+    calls = [0]
+    orig_get = sdk.projects.get_attachment
+
+    async def flaky_get(inp: Any) -> SimpleNamespace:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise ApiError(
+                "not ready",
+                status=409,
+                headers={"Retry-After": "0.2"},
+                body=SimpleNamespace(),
+                raw_body="{}",
+                operation_id="get_attachment",
+                request_id="req_retry",
+            )
+        return await orig_get(inp)
+
+    sdk.projects.get_attachment = flaky_get  # type: ignore[method-assign]
+
+    runner = FakeBrowserRunner(BrowserTaskResult("Done", "completed", 1, 0.2))
+    controller = ConversationController(
+        runner=runner,
+        sessions=SessionStore(tmp_path / "sessions.json"),
+        chat_agent=_make_fake_chat_agent(trigger_browse=True),
+    )
+    runtime = PhotonRuntime(
+        cfg,
+        controller,
+        sdk=sdk,  # type: ignore[arg-type]
+        guard=AllowlistGuard(cfg.allowed_users),
+    )
+
+    # Email turn triggers browse + retries 409 attachment without sending a progress ack email
+    await runtime.handle_event(
+        _make_event(
+            message_id="pho_msg_em2",
+            platform="email",
+            content={
+                "type": "group",
+                "parts": [
+                    {"type": "text", "text": "Check site"},
+                    {"type": "attachment", "attachmentId": "pho_att_flaky"},
+                ],
+            },
+        )
+    )
+    await asyncio.gather(*list(runtime._inflight))
+
+    assert calls[0] == 2
+    assert sdk.projects.downloads == ["pho_att_flaky"]
+    text_msgs = [i for i in sdk.projects.sent if i.body.content.type == "text"]
+    assert not any(m.headers.idempotency_key == "reply:pho_msg_em2:ack" for m in text_msgs)
+
+    # Verify typing(active=False) is sent BEFORE the final text reply
+    ordered = [
+        (i.body.content.type, getattr(i.body.content, "active", None))
+        for i in sdk.projects.sent
+        if i.body.content.type in {"typing", "text"}
+    ]
+    stop_idx = ordered.index(("typing", False))
+    text_idx = ordered.index(("text", None))
+    assert stop_idx < text_idx
