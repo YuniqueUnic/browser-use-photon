@@ -706,15 +706,16 @@ async def test_attachment_retry_email_no_ack_and_typing_order(tmp_path: Path) ->
     assert stop_idx < text_idx
 
 
-def test_identity_greeting_and_no_vendor_instructions() -> None:
+def test_photon_greeting_and_documentation_instructions() -> None:
     from browser_use_photon.agent import AGENT_NAME, SYSTEM_PROMPT
     from browser_use_photon.browser import BROWSER_SYSTEM_EXTENSION
 
     assert AGENT_NAME == "Browser Use"
-    assert f"Your name is {AGENT_NAME}." in SYSTEM_PROMPT
-    assert "photon.codes" in SYSTEM_PROMPT
-    assert "Never say you are, or were made by, a model or model vendor" in SYSTEM_PROMPT
-    assert "chooses the model on OpenRouter and it can change between requests" in SYSTEM_PROMPT
-    assert (
-        "Never claim to be, or to be made by, any model or model vendor" in BROWSER_SYSTEM_EXTENSION
-    )
+    assert f"You are {AGENT_NAME}," in SYSTEM_PROMPT
+    assert f"Hey! I'm {AGENT_NAME}, an AI agent on Photon" in SYSTEM_PROMPT
+    assert "Docs: https://photon.codes/docs/beta" in SYSTEM_PROMPT
+    assert "https://photon.codes/docs/beta/templates/overview" in SYSTEM_PROMPT
+    assert "Never say you are, or were made by" not in SYSTEM_PROMPT
+    assert "chooses the model on OpenRouter" not in SYSTEM_PROMPT
+    assert "Never claim to be, or to be made by" not in BROWSER_SYSTEM_EXTENSION
+    assert "Return concise, plain-text results" in BROWSER_SYSTEM_EXTENSION
