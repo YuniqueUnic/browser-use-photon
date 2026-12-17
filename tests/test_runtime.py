@@ -704,3 +704,17 @@ async def test_attachment_retry_email_no_ack_and_typing_order(tmp_path: Path) ->
     stop_idx = ordered.index(("typing", False))
     text_idx = ordered.index(("text", None))
     assert stop_idx < text_idx
+
+
+def test_identity_greeting_and_no_vendor_instructions() -> None:
+    from browser_use_photon.agent import AGENT_NAME, SYSTEM_PROMPT
+    from browser_use_photon.browser import BROWSER_SYSTEM_EXTENSION
+
+    assert AGENT_NAME == "Browser Use"
+    assert f"Your name is {AGENT_NAME}." in SYSTEM_PROMPT
+    assert "photon.codes" in SYSTEM_PROMPT
+    assert "Never say you are, or were made by, a model or model vendor" in SYSTEM_PROMPT
+    assert "chooses the model on OpenRouter and it can change between requests" in SYSTEM_PROMPT
+    assert (
+        "Never claim to be, or to be made by, any model or model vendor" in BROWSER_SYSTEM_EXTENSION
+    )
